@@ -1,0 +1,427 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SoulSettle: Lantern River</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: #000000; /* 初始黑底，防闪烁 */
+      font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    }
+    #hud {
+      position: fixed;
+      left: 14px;
+      bottom: 12px;
+      color: rgba(255,255,255,0.6);
+      font-size: 12px;
+      letter-spacing: 0.2px;
+      user-select: none;
+      pointer-events: none;
+      text-shadow: 0 2px 12px rgba(0,0,0,0.7);
+      line-height: 1.35;
+      z-index: 10;
+    }
+    #hud b { color: rgba(255,255,255,0.85); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <div><b>SoulSettle</b> — drag to orbit • scroll to zoom</div>
+    <div>Press <b>Space</b> to pause • Press <b>B</b> to toggle bloom</div>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+      }
+    }
+  </script>
+
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+    import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+    import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+    import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+    import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
+    import { Water } from 'three/addons/objects/Water.js';
+
+    // ----------------------------
+    // 1. Global Variables & Helpers
+    // ----------------------------
+    let water;
+    let heroLantern = null; // 主角灯笼
+    let isReleased = false; // 是否已放飞
+
+    // 画笔：给地平线加厚
+    function createSkyGradient(topColor, middleColor, bottomColor) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 2;
+      canvas.height = 512;
+      const context = canvas.getContext('2d');
+      const gradient = context.createLinearGradient(0, 0, 0, 512);
+      
+      gradient.addColorStop(0, topColor);       
+      gradient.addColorStop(0.5, middleColor);  
+      gradient.addColorStop(0.85, bottomColor); 
+      gradient.addColorStop(1, bottomColor);    
+      
+      context.fillStyle = gradient;
+      context.fillRect(0, 0, 2, 512);
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      return texture;
+    }
+
+    // ----------------------------
+    // 2. Settings (The Control Panel)
+    // ----------------------------
+    const SETTINGS = {
+      // River logic (Invisible path)
+      riverLength: 520,
+      riverVisualSize: 1000, 
+      baseWidth: 28,
+      widthAmp: 6,
+      widthFreq: 0.018,
+
+      curveAmp1: 11,
+      curveFreq1: 0.028,
+      curveAmp2: 5,
+      curveFreq2: 0.011,
+
+      // Lanterns
+      lanternCount: 12000, 
+      lanternColor: new THREE.Color('#FFD700'), // Gold
+      lanternSizeMin: 7.0,
+      lanternSizeMax: 15.0,
+
+      // Flow motion
+      flowScale: 0.028,
+      flowTimeScale: 0.12,
+      downstreamBias: 1.05,
+      baseSpeed: 3.0,
+
+      // Bloom (Glow)
+      bloomStrength: 0.5,
+      bloomRadius: 0.3,
+      bloomThreshold: 0.6, 
+
+      // Camera
+      fov: 50,
+    };
+
+    // ----------------------------
+    // 3. Setup Scene & Camera
+    // ----------------------------
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+
+    // Sky & Fog
+    const skyTop = '#4a235a'; 
+    const skyMiddle = '#ff8c69'; 
+    const skyBottom = '#0f2e4f'; 
+
+    scene.background = createSkyGradient(skyTop, skyMiddle, skyBottom);
+    scene.fog = new THREE.FogExp2(new THREE.Color(skyBottom), 0.0055);
+
+    const camera = new THREE.PerspectiveCamera(SETTINGS.fov, window.innerWidth / window.innerHeight, 0.1, 2000);
+    // 你的相机位置很高，所以我把灯笼的初始位置也调高了
+    camera.position.set(0, 82, 48); 
+    
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.maxDistance = 200;
+    controls.minPolarAngle = 0.1; 
+    controls.maxPolarAngle = Math.PI / 2 - 0.05; 
+    controls.target.set(0, 0, 0);
+
+    // ----------------------------
+    // 4. The Ocean (Water)
+    // ----------------------------
+    const textureLoader = new THREE.TextureLoader();
+    const waterNormals = textureLoader.load( 'https://raw.githubusercontent.com/mrdoob/three.js/master/examples/textures/water/waternormals.jpg', function ( texture ) {
+        texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+    });
+
+    const waterGeometry = new THREE.PlaneGeometry(SETTINGS.riverVisualSize, SETTINGS.riverVisualSize);
+    
+    water = new Water(
+      waterGeometry,
+      {
+          textureWidth: 512,
+          textureHeight: 512,
+          waterNormals: waterNormals,
+          sunDirection: new THREE.Vector3(),
+          sunColor: 0xffaa00,    
+          waterColor: 0x000f1a,  
+          distortionScale: 8.0,  
+          fog: scene.fog !== undefined
+      }
+    );
+    water.rotation.x = -Math.PI / 2;
+    water.position.y = -0.5; 
+    scene.add(water);
+
+    // Sunset Light
+    const sun = new THREE.DirectionalLight(0xffaa00, 2.5);
+    sun.position.set(-100, 20, -100);
+    scene.add(sun);
+    
+    water.material.uniforms['sunDirection'].value.copy(sun.position).normalize();
+
+    // ----------------------------
+    // 5. Post-Processing (Bloom)
+    // ----------------------------
+    const composer = new EffectComposer(renderer);
+    composer.addPass(new RenderPass(scene, camera));
+
+    const bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(window.innerWidth, window.innerHeight),
+      SETTINGS.bloomStrength,
+      SETTINGS.bloomRadius,
+      SETTINGS.bloomThreshold
+    );
+    composer.addPass(bloomPass);
+    composer.addPass(new OutputPass());
+
+    // ----------------------------
+    // 6. Lanterns (Particles)
+    // ----------------------------
+    const perlin = new ImprovedNoise();
+    const N = SETTINGS.lanternCount;
+    const positions = new Float32Array(N * 3);
+    const phases = new Float32Array(N);
+    const sizes = new Float32Array(N);
+    const twinkles = new Float32Array(N);
+
+    const zStart = -SETTINGS.riverLength * 0.5;
+    const zEnd   =  SETTINGS.riverLength * 0.5;
+
+    function curveCenter(z) {
+      return Math.sin(z * SETTINGS.curveFreq1) * SETTINGS.curveAmp1 + Math.sin(z * SETTINGS.curveFreq2) * SETTINGS.curveAmp2;
+    }
+    function riverWidth(z) {
+      return SETTINGS.baseWidth + Math.sin(z * SETTINGS.widthFreq) * SETTINGS.widthAmp;
+    }
+
+    function respawn(i, zOverride = null) {
+      const i3 = i * 3;
+      const z = (zOverride !== null) ? zOverride : (zStart - Math.random() * 35);
+      const cx = curveCenter(z);
+      const halfW = 0.5 * riverWidth(z);
+      const x = cx + (Math.random() * 2 - 1) * halfW * 0.92;
+      const y = 0.1 + Math.random() * 0.4; 
+
+      positions[i3 + 0] = x;
+      positions[i3 + 1] = y;
+      positions[i3 + 2] = z;
+      phases[i] = Math.random();
+      twinkles[i] = Math.random() * 2 - 1;
+      sizes[i] = SETTINGS.lanternSizeMin + Math.random() * (SETTINGS.lanternSizeMax - SETTINGS.lanternSizeMin);
+    }
+
+    for (let i = 0; i < N; i++) {
+      const z = THREE.MathUtils.lerp(zStart, zEnd, Math.random());
+      respawn(i, z);
+    }
+
+    const lanternGeo = new THREE.BufferGeometry();
+    lanternGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    lanternGeo.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
+    lanternGeo.setAttribute('aSize', new THREE.BufferAttribute(sizes, 1));
+    lanternGeo.setAttribute('aTwinkle', new THREE.BufferAttribute(twinkles, 1));
+
+    const lanternMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: { value: 0 },
+        uColor: { value: SETTINGS.lanternColor }
+      },
+      vertexShader: `
+        uniform float uTime;
+        attribute float aPhase;
+        attribute float aSize;
+        attribute float aTwinkle;
+        varying float vPhase;
+        varying float vTwinkle;
+        void main() {
+          vPhase = aPhase;
+          vTwinkle = aTwinkle;
+          vec3 pos = position;
+          pos.y += sin(uTime * 0.8 + aPhase * 6.28) * 0.14;
+          vec4 mv = modelViewMatrix * vec4(pos, 1.0);
+          float breath = 1.0 + 0.2 * sin(uTime * 1.25 + aPhase * 6.28);
+          gl_PointSize = aSize * breath * (260.0 / -mv.z);
+          gl_Position = projectionMatrix * mv;
+        }
+      `,
+      fragmentShader: `
+        uniform float uTime;
+        uniform vec3 uColor;
+        varying float vPhase;
+        varying float vTwinkle;
+        void main() {
+          vec2 p = gl_PointCoord * 2.0 - 1.0;
+          float r = length(p);
+          float glow = smoothstep(1.0, 0.0, r);
+          float core = smoothstep(0.35, 0.0, r);
+          float flicker = 0.88 + 0.12 * sin(uTime * 3.0 + vPhase * 10.0 + vTwinkle * 5.0);
+          vec3 col = uColor * (2.0 * core + 0.6 * glow) * flicker;
+          if (glow < 0.02) discard;
+          gl_FragColor = vec4(col, glow);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    });
+
+    const lanterns = new THREE.Points(lanternGeo, lanternMat);
+    lanterns.renderOrder = 2;
+    scene.add(lanterns);
+
+    // ----------------------------
+    // 7. Animation Loop
+    // ----------------------------
+    const clock = new THREE.Clock();
+    let paused = false;
+    let bloomEnabled = true;
+
+    // --- 【新功能】创建主角灯笼 ---
+    function createHeroLantern() {
+        const geometry = new THREE.SphereGeometry(0.5, 32, 32); // 大一点
+        const material = new THREE.MeshBasicMaterial({
+            color: 0xffdd44, 
+            transparent: true,
+            opacity: 0, // 初始不可见
+        });
+        
+        heroLantern = new THREE.Mesh(geometry, material);
+        
+        // 放在相机正前方，看起来比较近
+        // 因为你的相机很高(82)，我们也得放高点
+        heroLantern.position.set(0, 5, 40); 
+        
+        scene.add(heroLantern);
+    }
+    // 立即创建
+    createHeroLantern();
+
+    // --- 【新功能】监听鼠标/手指按下，开始放飞 ---
+    window.addEventListener('mousedown', () => {
+        if(heroLantern) {
+            heroLantern.material.opacity = 1; // 显形
+            isReleased = true; // 开启飞行开关
+        }
+    });
+
+    // 触摸屏支持
+    window.addEventListener('touchstart', () => {
+        if(heroLantern) {
+            heroLantern.material.opacity = 1; 
+            isReleased = true; 
+        }
+    });
+
+    function updateLanterns(dt, t) {
+      const flowS = SETTINGS.flowScale;
+      const timeS = SETTINGS.flowTimeScale;
+      const baseSpeed = SETTINGS.baseSpeed;
+
+      for (let i = 0; i < N; i++) {
+        const i3 = i * 3;
+        let x = positions[i3];
+        let y = positions[i3 + 1];
+        let z = positions[i3 + 2];
+
+        // Flow field logic
+        const n = perlin.noise(x * flowS, z * flowS, t * timeS);
+        const angle = (n * 0.5 + 0.5) * Math.PI * 2.0;
+        
+        let vx = Math.cos(angle) * 0.65;
+        let vz = Math.sin(angle) * 0.35 + SETTINGS.downstreamBias;
+
+        const cx = curveCenter(z);
+        vx += (cx - x) * 0.02; 
+
+        const len = Math.hypot(vx, vz);
+        vx /= len; vz /= len;
+        const speed = baseSpeed * (0.6 + 0.5 * (perlin.noise(x*0.1, z*0.1, t*0.5)+0.5));
+
+        x += vx * speed * dt;
+        z += vz * speed * dt;
+
+        const halfW = riverWidth(z) * 0.5;
+        if (Math.abs(x - cx) > halfW) x = cx + Math.sign(x - cx) * halfW;
+        if (z > zEnd + 25) { respawn(i); continue; }
+
+        positions[i3] = x;
+        positions[i3 + 1] = y;
+        positions[i3 + 2] = z;
+      }
+      lanternGeo.attributes.position.needsUpdate = true;
+    }
+
+    // 这里就是你的 Loop，它叫 animate
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.033, clock.getDelta());
+      const t = clock.elapsedTime;
+
+      controls.update();
+
+      if (water) water.material.uniforms['time'].value += 0.08 * dt * 10.0; 
+
+      lanternMat.uniforms.uTime.value = t;
+      if (!paused) updateLanterns(dt, t);
+
+      // --- 【新功能】主角灯笼飞行动画 ---
+      if (heroLantern && isReleased) {
+          // 往 Z 轴负方向飞（远离相机）
+          heroLantern.position.z -= 0.2; 
+          // 慢慢往上飘
+          heroLantern.position.y += 0.02;
+          // 加一点左右摇摆
+          heroLantern.position.x += Math.sin(t * 2) * 0.02;
+
+          // 飞得太远就让它变暗
+          if(heroLantern.position.z < -50) {
+             heroLantern.material.opacity -= 0.005;
+          }
+      }
+
+      bloomPass.enabled = bloomEnabled;
+      composer.render();
+    }
+    animate();
+
+    window.addEventListener('resize', () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      renderer.setSize(w, h);
+      composer.setSize(w, h);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') paused = !paused;
+      if (e.key.toLowerCase() === 'b') bloomEnabled = !bloomEnabled;
+    });
+  </script>
+</body>
+</html>
